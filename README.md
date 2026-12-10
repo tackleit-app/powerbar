@@ -42,7 +42,16 @@ powerbar plugin install            # refreshes every 5 s; --interval 10 for less
 
 The menu bar shows `in→use W` while charging (e.g. `31→12W`), the load on battery, and a red
 warning triangle when the battery drains although a charger is connected. Click it for details
-and a live view in Terminal. Enable *SwiftBar > Preferences > Launch at Login* to keep it after a restart.
+and a live view in Terminal.
+
+Choose what the menu bar shows at all times in the menu under *Show in menu bar* (power, battery %,
+CPU, memory, swap), or from the terminal:
+
+```sh
+powerbar menubar power,cpu,memory,swap     # e.g. 31→12W  CPU 23%  RAM 11G  Swap 903M
+powerbar menubar toggle battery
+powerbar menubar                            # show the current choice
+``` Enable *SwiftBar > Preferences > Launch at Login* to keep it after a restart.
 
 Without Homebrew: `make && sudo make install` (needs the Xcode Command Line Tools:
 `xcode-select --install`).
@@ -56,6 +65,7 @@ powerbar --csv [SECONDS]  CSV rows, e.g. powerbar --csv 5 > power.csv
 powerbar -n COUNT ...     stop after COUNT readings
 powerbar --slow           use only the battery driver (once-a-minute values)
 powerbar plugin install | uninstall
+powerbar menubar [ITEMS] | toggle ITEM     what the menu bar shows at all times
 ```
 
 CPU use is averaged since the previous run (in the menu bar: since the last refresh; on a first

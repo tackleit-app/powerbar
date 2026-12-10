@@ -27,6 +27,7 @@ extern char **environ;
 
 static const char *PLUGIN_NAME_PREFIX = "powerbar.";
 static const char *SWIFTBAR_ID = "com.ameba.SwiftBar";
+static const char *PREFS_ID = "com.tackleit.powerbar";
 
 static volatile sig_atomic_t stop_requested = 0;
 static void on_signal(int sig) {
@@ -49,6 +50,9 @@ static void usage(FILE *f) {
             "  powerbar --swiftbar       output for a SwiftBar menu bar plugin\n"
             "  powerbar plugin install [--interval SECONDS]   add powerbar to the menu bar\n"
             "  powerbar plugin uninstall                       remove it from the menu bar\n"
+            "  powerbar menubar [ITEMS]  show or choose what the menu bar shows at all times,\n"
+            "                            ITEMS: comma-separated power,battery,cpu,memory,swap\n"
+            "  powerbar menubar toggle ITEM                    turn one item on or off\n"
             "  powerbar --version\n"
             "\n"
             "CPU is averaged since the previous run (or over about 1 s), with the 1, 5 and 15 min load;\n"
@@ -331,18 +335,147 @@ static const char *battery_symbol(int pct) {
     return "battery.100";
 }
 
+// ---------- what the menu bar shows at all times ----------
+
+enum { MB_POWER = 1, MB_BATTERY = 2, MB_CPU = 4, MB_MEMORY = 8, MB_SWAP = 16 };
+#define MB_DEFAULT MB_POWER
+
+static const struct {
+    const char *name, *alias, *label;
+    int bit;
+} MB_ITEMS[] = {
+    {"power", "watts", "Power (W)", MB_POWER}, {"battery", "percent", "Battery %", MB_BATTERY},
+    {"cpu", NULL, "CPU", MB_CPU},              {"memory", "ram", "Memory", MB_MEMORY},
+    {"swap", NULL, "Swap", MB_SWAP},
+};
+#define MB_COUNT (int)(sizeof MB_ITEMS / sizeof MB_ITEMS[0])
+
+static int mb_bit(const char *name, size_t len) {
+    for (int i = 0; i < MB_COUNT; i++) {
+        const char *a = MB_ITEMS[i].alias;
+        if ((strlen(MB_ITEMS[i].name) == len && !strncmp(MB_ITEMS[i].name, name, len)) ||
+            (a && strlen(a) == len && !strncmp(a, name, len)))
+            return MB_ITEMS[i].bit;
+    }
+    return 0;
+}
+
+// Parses "power,cpu,swap". Returns false and names the first unknown item in bad.
+static bool mb_parse(const char *list, int *mask, char *bad, size_t bad_n) {
+    *mask = 0;
+    for (const char *p = list; *p;) {
+        while (*p == ',' || *p == ' ') p++;
+        if (!*p) break;
+        size_t len = strcspn(p, ", ");
+        int bit = mb_bit(p, len);
+        if (!bit) {
+            if (bad) snprintf(bad, bad_n, "%.*s", (int)len, p);
+            return false;
+        }
+        *mask |= bit;
+        p += len;
+    }
+    return true;
+}
+
+static void mb_format(int mask, char *out, size_t n) {
+    out[0] = 0;
+    size_t len = 0;
+    for (int i = 0; i < MB_COUNT && len < n; i++)
+        if (mask & MB_ITEMS[i].bit)
+            len += snprintf(out + len, n - len, "%s%s", len ? "," : "", MB_ITEMS[i].name);
+}
+
+static int mb_load(void) {
+    CFStringRef app = CFStringCreateWithCString(NULL, PREFS_ID, kCFStringEncodingUTF8);
+    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("MenuBarItems"), app);
+    int mask = MB_DEFAULT;
+    if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
+        char raw[256];
+        int m;
+        if (CFStringGetCString((CFStringRef)v, raw, sizeof raw, kCFStringEncodingUTF8) &&
+            mb_parse(raw, &m, NULL, 0))
+            mask = m;
+    }
+    if (v) CFRelease(v);
+    CFRelease(app);
+    return mask;
+}
+
+static bool mb_save(int mask) {
+    char list[128];
+    mb_format(mask, list, sizeof list);
+    CFStringRef app = CFStringCreateWithCString(NULL, PREFS_ID, kCFStringEncodingUTF8);
+    CFStringRef val = CFStringCreateWithCString(NULL, list, kCFStringEncodingUTF8);
+    CFPreferencesSetAppValue(CFSTR("MenuBarItems"), val, app);
+    bool ok = CFPreferencesAppSynchronize(app);
+    CFRelease(val);
+    CFRelease(app);
+    return ok;
+}
+
+// Compact size for the menu bar: "903M", "1.2G", "11G".
+static void fmt_size_short(char *buf, size_t n, double bytes) {
+    if (bytes < GiB) snprintf(buf, n, "%.0fM", bytes / (1024.0 * 1024.0));
+    else if (bytes < 10 * GiB) snprintf(buf, n, "%.1fG", bytes / GiB);
+    else snprintf(buf, n, "%.0fG", bytes / GiB);
+}
+
+static void append(char *buf, size_t n, const char *part) {
+    size_t len = strlen(buf);
+    if (len < n) snprintf(buf + len, n - len, "%s%s", len ? "  " : "", part);
+}
+
+// The always-visible menu bar text: the chosen items, e.g. "31→12W  CPU 23%  RAM 11G".
+static void menubar_title(const Reading *r, const SysStats *st, State s, int mask, char *out,
+                          size_t n) {
+    char part[48];
+    out[0] = 0;
+    if (mask & MB_POWER) {
+        if (state_is_warning(s) || s == ST_CHARGING)
+            snprintf(part, sizeof part, "%.0f→%.0fW", r->in_w, r->load_w);
+        else
+            snprintf(part, sizeof part, "%.0fW", r->load_w);
+        append(out, n, part);
+    }
+    if ((mask & MB_BATTERY) && r->has_battery && r->percent >= 0) {
+        snprintf(part, sizeof part, "%d%%", r->percent);
+        append(out, n, part);
+    }
+    if ((mask & MB_CPU) && st->cpu_pct >= 0) {
+        snprintf(part, sizeof part, "CPU %.0f%%", st->cpu_pct);
+        append(out, n, part);
+    }
+    if ((mask & MB_MEMORY) && st->mem_used_b > 0) {
+        char sz[16];
+        fmt_size_short(sz, sizeof sz, st->mem_used_b);
+        snprintf(part, sizeof part, "RAM %s", sz);
+        append(out, n, part);
+    }
+    if ((mask & MB_SWAP) && st->swap_used_b >= 0) {
+        char sz[16];
+        fmt_size_short(sz, sizeof sz, st->swap_used_b);
+        snprintf(part, sizeof part, "Swap %s", sz);
+        append(out, n, part);
+    }
+}
+
 static int print_swiftbar(const Reading *r, const SysStats *st) {
     State s = classify(r);
     const char *red = "#e0443e";
+    int mask = mb_load();
+    char title[160], icon[48];
+    menubar_title(r, st, s, mask, title, sizeof title);
+    if (!title[0]) menubar_title(r, st, s, MB_POWER, title, sizeof title);
     if (state_is_warning(s))
-        printf("%.0f→%.0fW | sfimage=exclamationmark.triangle.fill color=%s\n", r->in_w, r->load_w,
-               red);
+        snprintf(icon, sizeof icon, "exclamationmark.triangle.fill color=%s", red);
     else if (s == ST_CHARGING)
-        printf("%.0f→%.0fW | sfimage=bolt.fill\n", r->in_w, r->load_w);
+        snprintf(icon, sizeof icon, "bolt.fill");
     else if (r->external)
-        printf("%.0fW | sfimage=powerplug.fill\n", r->load_w);
+        snprintf(icon, sizeof icon, "powerplug.fill");
     else
-        printf("%.0fW | sfimage=%s\n", r->load_w, battery_symbol(r->percent));
+        snprintf(icon, sizeof icon, "%s", battery_symbol(r->percent));
+    printf("%s | sfimage=%s\n", title, icon);
 
     printf("---\n");
     char head[160], lines[6][128];
@@ -364,6 +497,11 @@ static int print_swiftbar(const Reading *r, const SysStats *st) {
     char self[PATH_MAX];
     self_path(self, sizeof self);
     printf("Live view in Terminal | bash=\"%s\" param1=-w terminal=true\n", self);
+    printf("Show in menu bar\n");
+    for (int i = 0; i < MB_COUNT; i++)
+        printf("--%s | bash=\"%s\" param1=menubar param2=toggle param3=%s terminal=false "
+               "refresh=true checked=%s\n",
+               MB_ITEMS[i].label, self, MB_ITEMS[i].name, (mask & MB_ITEMS[i].bit) ? "true" : "false");
     printf("Refresh | refresh=true\n");
     return 0;
 }
@@ -508,6 +646,45 @@ static int plugin_uninstall(void) {
     return 0;
 }
 
+static int menubar_cmd(int argc, char **argv) {
+    int mask = mb_load();
+    char list[128], bad[64];
+    if (argc >= 3) {
+        int m;
+        if (!strcmp(argv[2], "toggle") && argc == 4) {
+            int bit = mb_bit(argv[3], strlen(argv[3]));
+            if (!bit) {
+                fprintf(stderr, "powerbar: unknown item %s (power, battery, cpu, memory, swap)\n",
+                        argv[3]);
+                return 1;
+            }
+            mask ^= bit;
+        } else if (!strcmp(argv[2], "toggle")) {
+            fprintf(stderr, "powerbar: toggle needs one item: power, battery, cpu, memory, swap\n");
+            return 1;
+        } else if (argc == 3 && mb_parse(argv[2], &m, bad, sizeof bad)) {
+            mask = m;
+        } else {
+            fprintf(stderr, "powerbar: unknown item %s (power, battery, cpu, memory, swap)\n",
+                    argc == 3 ? bad : argv[2]);
+            return 1;
+        }
+        if (!mb_save(mask)) {
+            fprintf(stderr, "powerbar: cannot save the setting\n");
+            return 1;
+        }
+        // From the SwiftBar menu, SwiftBar refreshes the plugin itself.
+        if (!getenv("SWIFTBAR") && swiftbar_installed()) refresh_swiftbar();
+    }
+    mb_format(mask, list, sizeof list);
+    printf("Menu bar shows: %s%s\n", list[0] ? list : "power",
+           list[0] ? "" : " (nothing chosen, so power)");
+    if (argc < 3)
+        printf("Change: powerbar menubar power,cpu,memory,swap (items: power, battery, cpu, "
+               "memory, swap)\n       or use \"Show in menu bar\" in the powerbar menu.\n");
+    return 0;
+}
+
 // ---------- main ----------
 
 static bool parse_seconds(const char *s, double *out) {
@@ -540,6 +717,8 @@ int main(int argc, char **argv) {
         usage(stderr);
         return 1;
     }
+
+    if (argc >= 2 && strcmp(argv[1], "menubar") == 0) return menubar_cmd(argc, argv);
 
     enum { ONCE, WATCH, CSV, SWIFTBAR } mode = ONCE;
     double interval = 1;
