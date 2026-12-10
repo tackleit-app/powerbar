@@ -6,6 +6,8 @@ Live power readings for MacBooks, in the terminal and in the menu bar:
 - **Mac uses**: what the computer itself consumes,
 - **Battery**: watts going into the battery (+) or coming out of it (−),
 
+plus average **CPU**, **memory** and **swap** use,
+
 plus a plain-language diagnosis: *Charging*, *Charging on hold, battery is draining*,
 *Charger too weak*, *Charger connected but supplies no power* (cable or port problem).
 
@@ -19,6 +21,9 @@ Charging · 86 %, full in 50 min
   Mac uses          8.2 W
   Battery         +17.2 W   (12.83 V, +1.34 A)
   Health         83 % of design, 405 cycles
+  CPU                12 %   (average over 5.0 s; load 2.76 3.77 6.80 on 8 cores)
+  Memory            9.5 GB  (of 16 GB, 59 %, pressure normal)
+  Swap              927 MB  (of 2.0 GB allocated)
   Source: SMC, live (about 1 s)
 ```
 
@@ -52,6 +57,12 @@ powerbar -n COUNT ...     stop after COUNT readings
 powerbar --slow           use only the battery driver (once-a-minute values)
 powerbar plugin install | uninstall
 ```
+
+CPU use is averaged since the previous run (in the menu bar: since the last refresh; on a first
+run, over about 1 s) and shown with the 1, 5 and 15 minute load average. In the live view each row
+averages the CPU since the row before, and Ctrl+C also prints the average CPU, memory and swap use.
+Memory is counted like Activity Monitor's *Memory Used* (app memory + wired + compressed).
+`--csv` adds the columns `cpu_pct`, `mem_used_gb` and `swap_used_gb`.
 
 ## Compatibility
 

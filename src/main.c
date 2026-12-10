@@ -17,6 +17,7 @@
 
 #include "reading.h"
 #include "sample.h"
+#include "sysstat.h"
 
 #ifndef POWERBAR_VERSION
 #define POWERBAR_VERSION "dev"
@@ -36,7 +37,8 @@ static void on_signal(int sig) {
 static void usage(FILE *f) {
     fprintf(f,
             "powerbar %s: how many watts come from the charger, how many the Mac uses,\n"
-            "and how many go into (or come out of) the battery. No sudo needed.\n"
+            "and how many go into (or come out of) the battery, plus average CPU, memory\n"
+            "and swap use. No sudo needed.\n"
             "\n"
             "Usage:\n"
             "  powerbar                  one reading\n"
@@ -48,6 +50,9 @@ static void usage(FILE *f) {
             "  powerbar plugin install [--interval SECONDS]   add powerbar to the menu bar\n"
             "  powerbar plugin uninstall                       remove it from the menu bar\n"
             "  powerbar --version\n"
+            "\n"
+            "CPU is averaged since the previous run (or over about 1 s), with the 1, 5 and 15 min load;\n"
+            "memory is counted like Activity Monitor's Memory Used.\n"
             "\n"
             "Menu bar: brew install --cask swiftbar && powerbar plugin install\n",
             POWERBAR_VERSION);
@@ -101,18 +106,78 @@ static int detail_lines(const Reading *r, char lines[][128], int max) {
     return k;
 }
 
+#define GiB (1024.0 * 1024.0 * 1024.0)
+
+// "927 MB" below 1 GB, else "11.2 GB"; right-aligned in width characters.
+static void fmt_size(char *buf, size_t n, double bytes, int width) {
+    if (bytes < GiB) snprintf(buf, n, "%*.0f MB", width, bytes / (1024.0 * 1024.0));
+    else snprintf(buf, n, "%*.1f GB", width, bytes / GiB);
+}
+
+static void fmt_window(char *buf, size_t n, double s) {
+    if (s < 10) snprintf(buf, n, "%.1f s", s);
+    else if (s < 90) snprintf(buf, n, "%.0f s", s);
+    else snprintf(buf, n, "%.0f min", s / 60);
+}
+
+// CPU, memory and swap lines, aligned with detail_lines().
+static int sys_lines(const SysStats *st, char lines[][128], int max) {
+    int k = 0;
+    char a[48], b[48];
+    if (k < max && (st->cpu_pct >= 0 || st->load[0] >= 0)) {
+        char cpu[24] = "     ?  ", extra[96] = "";
+        int len = 0;
+        if (st->cpu_pct >= 0) {
+            snprintf(cpu, sizeof cpu, "%6.0f %%", st->cpu_pct);
+            fmt_window(a, sizeof a, st->cpu_window_s);
+            len = snprintf(extra, sizeof extra, "average over %s", a);
+        }
+        if (st->load[0] >= 0 && len >= 0 && (size_t)len < sizeof extra) {
+            len += snprintf(extra + len, sizeof extra - len, "%sload %.2f %.2f %.2f", len ? "; " : "",
+                            st->load[0], st->load[1], st->load[2]);
+            if (st->ncpu > 0 && (size_t)len < sizeof extra)
+                snprintf(extra + len, sizeof extra - len, " on %d cores", st->ncpu);
+        }
+        snprintf(lines[k++], 128, "CPU            %s   (%s)", cpu, extra);
+    }
+    if (k < max && st->mem_used_b > 0) {
+        fmt_size(a, sizeof a, st->mem_used_b, 6);
+        const char *pressure = mem_pressure_label(st->mem_pressure);
+        if (st->mem_total_b > 0) {
+            snprintf(b, sizeof b, "%.0f GB", st->mem_total_b / GiB);
+            snprintf(lines[k++], 128, "Memory         %s  (of %s, %.0f %%%s%s)", a, b,
+                     100.0 * st->mem_used_b / st->mem_total_b, pressure ? ", pressure " : "",
+                     pressure ? pressure : "");
+        } else {
+            snprintf(lines[k++], 128, "Memory         %s", a);
+        }
+    }
+    if (k < max && st->swap_used_b >= 0) {
+        fmt_size(a, sizeof a, st->swap_used_b, 6);
+        if (st->swap_total_b > 0) {
+            fmt_size(b, sizeof b, st->swap_total_b, 0);
+            snprintf(lines[k++], 128, "Swap           %s  (of %s allocated)", a, b);
+        } else {
+            snprintf(lines[k++], 128, "Swap           %s", a);
+        }
+    }
+    return k;
+}
+
 static const char *source_label(Source s) {
     return s == SRC_SMC ? "SMC, live (about 1 s)" : "battery driver (refreshes about once a minute)";
 }
 
 // ---------- modes ----------
 
-static int print_once(const Reading *r) {
+static int print_once(const Reading *r, const SysStats *st) {
     State s = classify(r);
     char head[160], lines[6][128];
     headline(r, s, head, sizeof head);
     printf("%s\n", head);
     int k = detail_lines(r, lines, 6);
+    for (int i = 0; i < k; i++) printf("  %s\n", lines[i]);
+    k = sys_lines(st, lines, 6);
     for (int i = 0; i < k; i++) printf("  %s\n", lines[i]);
     if (r->not_charging_code && r->external)
         printf("  macOS charging hold code: %ld\n", r->not_charging_code);
@@ -135,13 +200,17 @@ static int run_loop(bool csv, double interval, long count, bool allow_smc) {
 
     if (csv)
         printf("time,percent,charger_connected,state,charger_w,mac_w,battery_w,battery_v,"
-               "battery_a,source\n");
+               "battery_a,source,cpu_pct,mem_used_gb,swap_used_gb\n");
     else
-        printf("%-8s  %9s  %9s  %9s  %5s  %s\n", "time", "charger", "mac", "battery", "batt",
-               "state");
+        printf("%-8s  %9s  %9s  %9s  %5s  %5s  %8s  %8s  %s\n", "time", "charger", "mac",
+               "battery", "batt", "cpu", "memory", "swap", "state");
 
     double sum_in = 0, sum_load = 0, sum_batt = 0, wh_in = 0, wh_load = 0;
-    long n = 0;
+    double sum_mem = 0, sum_swap = 0, max_swap = 0, last_cpu = -1;
+    long n = 0, n_mem = 0, n_swap = 0;
+    // CPU per row covers the time since the previous row; the session average covers
+    // first_ticks..prev_ticks. Both start with a short measurement at session start.
+    CpuTicks first_ticks = {0, 0}, prev_ticks = {0, 0};
     struct timespec t0, prev, now;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     prev = t0;
@@ -152,6 +221,22 @@ static int run_loop(bool csv, double interval, long count, bool allow_smc) {
             fprintf(stderr, "powerbar: no battery and no SMC power data on this Mac\n");
             return 2;
         }
+        SysStats st;
+        sys_sample_now(&st);
+        CpuTicks ticks;
+        if (n == 0) {
+            double window;
+            last_cpu = cpu_pct_short(&first_ticks, &prev_ticks, &window);
+            if (last_cpu < 0) first_ticks.total = prev_ticks.total = 0;
+        } else if (prev_ticks.total && cpu_ticks(&ticks) && ticks.total > prev_ticks.total) {
+            last_cpu = cpu_pct_between(prev_ticks, ticks);
+            prev_ticks = ticks;
+        } else if (!prev_ticks.total && cpu_ticks(&prev_ticks)) {
+            first_ticks = prev_ticks;
+        }
+        // The tick counters advance about once a second; with shorter intervals a row
+        // without new ticks repeats the last value.
+        st.cpu_pct = last_cpu;
         State s = classify(&r);
         clock_gettime(CLOCK_MONOTONIC, &now);
         double dt_h = ((now.tv_sec - prev.tv_sec) + (now.tv_nsec - prev.tv_nsec) / 1e9) / 3600.0;
@@ -164,13 +249,30 @@ static int run_loop(bool csv, double interval, long count, bool allow_smc) {
         time_t wall = time(NULL);
         char ts[32];
         strftime(ts, sizeof ts, csv ? "%Y-%m-%dT%H:%M:%S" : "%H:%M:%S", localtime(&wall));
-        if (csv)
-            printf("%s,%d,%d,%s,%.2f,%.2f,%.2f,%.3f,%.3f,%s\n", ts, r.percent, r.external ? 1 : 0,
-                   state_title(s), r.in_w, r.load_w, r.battery_w, r.battery_v, r.battery_a,
-                   r.source == SRC_SMC ? "smc" : "ioreg");
-        else
-            printf("%-8s  %7.1f W  %7.1f W  %+7.1f W  %4d%%  %s\n", ts, r.in_w, r.load_w,
-                   r.battery_w, r.percent, state_title(s));
+        char cpu[16] = "", mem[16] = "", swap[16] = "";
+        if (csv) {
+            if (st.cpu_pct >= 0) snprintf(cpu, sizeof cpu, "%.1f", st.cpu_pct);
+            if (st.mem_used_b > 0) snprintf(mem, sizeof mem, "%.2f", st.mem_used_b / GiB);
+            if (st.swap_used_b >= 0) snprintf(swap, sizeof swap, "%.2f", st.swap_used_b / GiB);
+            printf("%s,%d,%d,%s,%.2f,%.2f,%.2f,%.3f,%.3f,%s,%s,%s,%s\n", ts, r.percent,
+                   r.external ? 1 : 0, state_title(s), r.in_w, r.load_w, r.battery_w, r.battery_v,
+                   r.battery_a, r.source == SRC_SMC ? "smc" : "ioreg", cpu, mem, swap);
+        } else {
+            snprintf(cpu, sizeof cpu, st.cpu_pct >= 0 ? "%4.0f%%" : "    ?", st.cpu_pct);
+            if (st.mem_used_b > 0) fmt_size(mem, sizeof mem, st.mem_used_b, 5);
+            if (st.swap_used_b >= 0) fmt_size(swap, sizeof swap, st.swap_used_b, 5);
+            printf("%-8s  %7.1f W  %7.1f W  %+7.1f W  %4d%%  %5s  %8s  %8s  %s\n", ts, r.in_w,
+                   r.load_w, r.battery_w, r.percent, cpu, mem, swap, state_title(s));
+        }
+        if (st.mem_used_b > 0) {
+            sum_mem += st.mem_used_b;
+            n_mem++;
+        }
+        if (st.swap_used_b >= 0) {
+            sum_swap += st.swap_used_b;
+            if (st.swap_used_b > max_swap) max_swap = st.swap_used_b;
+            n_swap++;
+        }
 
         sum_in += r.in_w;
         sum_load += r.load_w;
@@ -186,6 +288,16 @@ static int run_loop(bool csv, double interval, long count, bool allow_smc) {
                 "\nAverage over %ld readings (%.0f s): charger %.1f W, Mac %.1f W, battery %+.1f W\n"
                 "Energy: %.2f Wh from the charger, %.2f Wh used by the Mac\n",
                 n, secs, sum_in / n, sum_load / n, sum_batt / n, wh_in, wh_load);
+        char cpu[32] = "?", mem[32] = "?", swap[32] = "?", peak[32] = "";
+        double avg_cpu = first_ticks.total ? cpu_pct_between(first_ticks, prev_ticks) : -1;
+        if (avg_cpu >= 0) snprintf(cpu, sizeof cpu, "%.0f %%", avg_cpu);
+        if (n_mem) fmt_size(mem, sizeof mem, sum_mem / n_mem, 0);
+        if (n_swap) {
+            fmt_size(swap, sizeof swap, sum_swap / n_swap, 0);
+            fmt_size(peak, sizeof peak, max_swap, 0);
+        }
+        printf("Average system use: CPU %s, memory %s, swap %s%s%s%s\n", cpu, mem, swap,
+               n_swap ? " (peak " : "", n_swap ? peak : "", n_swap ? ")" : "");
     }
     return 0;
 }
@@ -219,7 +331,7 @@ static const char *battery_symbol(int pct) {
     return "battery.100";
 }
 
-static int print_swiftbar(const Reading *r) {
+static int print_swiftbar(const Reading *r, const SysStats *st) {
     State s = classify(r);
     const char *red = "#e0443e";
     if (state_is_warning(s))
@@ -243,6 +355,12 @@ static int print_swiftbar(const Reading *r) {
     if (hint) printf("%s | size=12\n", hint);
     printf("Source: %s | size=11 color=gray\n", source_label(r->source));
     printf("---\n");
+    k = sys_lines(st, lines, 6);
+    for (int i = 0; i < k; i++) {
+        bool warn = i == 1 && st->mem_pressure >= 2;
+        printf("%s | font=Menlo size=12%s%s\n", lines[i], warn ? " color=" : "", warn ? red : "");
+    }
+    if (k) printf("---\n");
     char self[PATH_MAX];
     self_path(self, sizeof self);
     printf("Live view in Terminal | bash=\"%s\" param1=-w terminal=true\n", self);
@@ -462,5 +580,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "powerbar: no battery and no SMC power data on this Mac\n");
         return 2;
     }
-    return mode == SWIFTBAR ? print_swiftbar(&r) : print_once(&r);
+    SysStats st;
+    sys_sample_once(&st);
+    return mode == SWIFTBAR ? print_swiftbar(&r, &st) : print_once(&r, &st);
 }

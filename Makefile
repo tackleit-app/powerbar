@@ -1,4 +1,4 @@
-VERSION ?= 0.1.0
+VERSION ?= 0.2.0
 PREFIX  ?= /usr/local
 CC      ?= clang
 CFLAGS  ?= -O2
@@ -7,8 +7,8 @@ LDLIBS  = -framework IOKit -framework CoreFoundation
 # Set ARCHS="-arch arm64 -arch x86_64" for a universal binary.
 ARCHS   ?=
 
-SRC = src/main.c src/reading.c src/sample.c src/smc.c
-HDR = src/reading.h src/sample.h src/smc.h
+SRC = src/main.c src/reading.c src/sample.c src/smc.c src/sysstat.c
+HDR = src/reading.h src/sample.h src/smc.h src/sysstat.h
 
 .PHONY: all test install uninstall clean dist
 
@@ -21,8 +21,13 @@ build/test_classify: tests/test_classify.c src/reading.c src/reading.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ tests/test_classify.c src/reading.c
 
-test: build/test_classify powerbar
+build/test_sysstat: tests/test_sysstat.c src/sysstat.c src/sysstat.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ tests/test_sysstat.c src/sysstat.c
+
+test: build/test_classify build/test_sysstat powerbar
 	./build/test_classify
+	./build/test_sysstat
 	./powerbar --version
 	./powerbar --help > /dev/null
 	./powerbar > /dev/null || [ $$? -eq 2 ]   # exit 2 = no battery/SMC (e.g. CI VM)
